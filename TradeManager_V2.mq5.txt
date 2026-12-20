@@ -1,0 +1,380 @@
+//+------------------------------------------------------------------+
+//|                                             TradeManager_v2.mq5 |
+//|                                  Automated Trade Management System |
+//+------------------------------------------------------------------+
+#property copyright "MEGAN Trade Management System"
+#property link      ""
+#property version   "2.14"
+#property strict
+
+#include <Trade\Trade.mqh>
+CTrade trade;
+
+//--- INPUT PARAMETERS
+input string   InpBotToken             = "YOUR_TELEGRAM_BOT_TOKEN"; // Telegram Bot Token
+input string   InpChatID               = "YOUR_TELEGRAM_CHAT_ID";   // Telegram Chat ID
+
+// Session Start Hours (Server Time GMT+0)
+input int      InpAsianStart           = 0;   // Asian Session Start Hour
+input int      InpLondonStart          = 8;   // London Session Start Hour
+input int      InpNYStart              = 14;  // New York Session Start Hour
+
+// Dynamic Tracking Arrays
+ulong    trackedTickets[];
+datetime trackedOpenTimes[];
+double   trackedSL[];
+double   trackedTP[];
+
+//+------------------------------------------------------------------+
+//| Escape strings for safe JSON payloads                            |
+//+------------------------------------------------------------------+
+string EscapeJson(string value)
+{
+   StringReplace(value, "\\", "\\\\");
+   StringReplace(value, "\"", "\\\"");
+   StringReplace(value, "\r", "");
+   StringReplace(value, "\n", "\\n");
+   StringReplace(value, "\t", "\\t");
+   return value;
+}
+
+//+------------------------------------------------------------------+
+//| Expert initialization function                                   |
+//+------------------------------------------------------------------+
+int OnInit()
+{
+   SyncExistingPositions();
+   EventSetTimer(3);
+   SendTelegramMessage("🚀 *MEGAN Trade Management System Active!*\nCutoffs: Asian 13:30 WAT | London 16:30 WAT | NY 07:30 WAT (Next Day)\nServer Time Sync: " + TimeToString(TimeCurrent(), TIME_DATE|TIME_SECONDS));
+   return(INIT_SUCCEEDED);
+}
+
+//+------------------------------------------------------------------+
+//| Expert deinitialization function                                 |
+//+------------------------------------------------------------------+
+void OnDeinit(const int reason)
+{
+   EventKillTimer();
+}
+
+//+------------------------------------------------------------------+
+//| Timer event function                                             |
+//+------------------------------------------------------------------+
+void OnTimer()
+{
+   CheckSessionDeadlines();
+   CheckOpenPositions();
+}
+
+//+------------------------------------------------------------------+
+//| Pre-register active trades on startup without firing new alerts  |
+//+------------------------------------------------------------------+
+void SyncExistingPositions()
+{
+   int total = PositionsTotal();
+   for(int i = 0; i < total; i++)
+   {
+      ulong ticket = PositionGetTicket(i);
+      if(ticket <= 0 || !PositionSelectByTicket(ticket)) continue;
+
+      uint sz = trackedTickets.Size();
+      ArrayResize(trackedTickets, sz + 1);
+      ArrayResize(trackedOpenTimes, sz + 1);
+      ArrayResize(trackedSL, sz + 1);
+      ArrayResize(trackedTP, sz + 1);
+
+      trackedTickets[sz]   = ticket;
+      trackedOpenTimes[sz] = (datetime)PositionGetInteger(POSITION_TIME);
+      trackedSL[sz]        = PositionGetDouble(POSITION_SL);
+      trackedTP[sz]        = PositionGetDouble(POSITION_TP);
+   }
+}
+
+//+------------------------------------------------------------------+
+//| Trade Transaction Event (Instant detection for Modifies & Closes) |
+//+------------------------------------------------------------------+
+void OnTradeTransaction(const MqlTradeTransaction& trans, const MqlTradeRequest& request, const MqlTradeResult& result)
+{
+   // 1. LISTEN FOR SL/TP MODIFICATIONS
+   if(trans.type == TRADE_TRANSACTION_POSITION)
+   {
+      ulong ticket = trans.position;
+      if(ticket > 0 && PositionSelectByTicket(ticket))
+      {
+         double sl = PositionGetDouble(POSITION_SL);
+         double tp = PositionGetDouble(POSITION_TP);
+         string symbol = PositionGetString(POSITION_SYMBOL);
+
+         for(uint j = 0; j < trackedTickets.Size(); j++)
+         {
+            if(trackedTickets[j] == ticket)
+            {
+               if(MathAbs(trackedSL[j] - sl) > _Point || MathAbs(trackedTP[j] - tp) > _Point)
+               {
+                  trackedSL[j] = sl;
+                  trackedTP[j] = tp;
+
+                  string msg = "✏️ *TRADE MODIFIED* ✏️\n\n" +
+                               "Ticket: " + IntegerToString(ticket) + "\n" +
+                               "Symbol: " + symbol + "\n" +
+                               "New Stop Loss: " + ((sl > 0) ? DoubleToString(sl, _Digits) : "Not Set") + "\n" +
+                               "New Take Profit: " + ((tp > 0) ? DoubleToString(tp, _Digits) : "Not Set");
+
+                  SendTelegramMessage(msg);
+               }
+               break;
+            }
+         }
+      }
+   }
+
+   // 2. LISTEN FOR MANUAL & AUTOMATED EXIT DEALS
+   if(trans.type == TRADE_TRANSACTION_DEAL_ADD)
+   {
+      ulong dealTicket = trans.deal;
+      if(dealTicket > 0 && HistoryDealSelect(dealTicket))
+      {
+         ENUM_DEAL_ENTRY entryType = (ENUM_DEAL_ENTRY)HistoryDealGetInteger(dealTicket, DEAL_ENTRY);
+
+         // Trigger on Exit Deals
+         if(entryType == DEAL_ENTRY_OUT || entryType == DEAL_ENTRY_INOUT)
+         {
+            ulong posTicket = HistoryDealGetInteger(dealTicket, DEAL_POSITION_ID);
+
+            for(uint j = 0; j < trackedTickets.Size(); j++)
+            {
+               if(trackedTickets[j] == posTicket)
+               {
+                  double profit    = HistoryDealGetDouble(dealTicket, DEAL_PROFIT);
+                  double swap      = HistoryDealGetDouble(dealTicket, DEAL_SWAP);
+                  double comm      = HistoryDealGetDouble(dealTicket, DEAL_COMMISSION);
+                  double netProfit = profit + swap + comm;
+                  double volume    = HistoryDealGetDouble(dealTicket, DEAL_VOLUME);
+                  double exitPrice = HistoryDealGetDouble(dealTicket, DEAL_PRICE);
+                  string symbol    = HistoryDealGetString(dealTicket, DEAL_SYMBOL);
+                  ENUM_DEAL_TYPE type = (ENUM_DEAL_TYPE)HistoryDealGetInteger(dealTicket, DEAL_TYPE);
+                  datetime closeTime = (datetime)HistoryDealGetInteger(dealTicket, DEAL_TIME);
+
+                  string currency = AccountInfoString(ACCOUNT_CURRENCY);
+                  string msg = "❌ *TRADE CLOSED (Manual / TP / SL)* ❌\n\n" +
+                               "Ticket: " + IntegerToString(posTicket) + "\n" +
+                               "Action: " + (type == DEAL_TYPE_SELL ? "🟢 Closed BUY" : "🔴 Closed SELL") + "\n" +
+                               "Symbol: " + symbol + "\n" +
+                               "Volume: " + DoubleToString(volume, 2) + "\n" +
+                               "Open Time: " + TimeToString(trackedOpenTimes[j], TIME_DATE|TIME_SECONDS) + "\n" +
+                               "Close Time: " + TimeToString(closeTime, TIME_DATE|TIME_SECONDS) + "\n" +
+                               "Exit Price: " + DoubleToString(exitPrice, _Digits) + "\n" +
+                               "Profit/Loss: " + (netProfit >= 0 ? "📈 +" : "📉 ") + DoubleToString(netProfit, 2) + " " + currency;
+
+                  SendTelegramMessage(msg);
+
+                  // Remove ticket from tracking arrays
+                  RemoveTrackedTicket(j);
+                  break;
+               }
+            }
+         }
+      }
+   }
+}
+
+//+------------------------------------------------------------------+
+//| Remove ticket from internal arrays after closure                 |
+//+------------------------------------------------------------------+
+void RemoveTrackedTicket(uint index)
+{
+   uint total = trackedTickets.Size();
+   if(index >= total) return;
+
+   for(uint i = index; i < total - 1; i++)
+   {
+      trackedTickets[i]   = trackedTickets[i + 1];
+      trackedOpenTimes[i] = trackedOpenTimes[i + 1];
+      trackedSL[i]        = trackedSL[i + 1];
+      trackedTP[i]        = trackedTP[i + 1];
+   }
+
+   ArrayResize(trackedTickets, total - 1);
+   ArrayResize(trackedOpenTimes, total - 1);
+   ArrayResize(trackedSL, total - 1);
+   ArrayResize(trackedTP, total - 1);
+}
+
+//+------------------------------------------------------------------+
+//| Evaluate Open Positions & Set Auto 1:2 RR                        |
+//+------------------------------------------------------------------+
+void CheckOpenPositions()
+{
+   int total = PositionsTotal();
+   for(int i = total - 1; i >= 0; i--)
+   {
+      ulong ticket = PositionGetTicket(i);
+      if(ticket <= 0 || !PositionSelectByTicket(ticket)) continue;
+
+      double entryPrice = PositionGetDouble(POSITION_PRICE_OPEN);
+      double sl         = PositionGetDouble(POSITION_SL);
+      double tp         = PositionGetDouble(POSITION_TP);
+      string symbol     = PositionGetString(POSITION_SYMBOL);
+      ENUM_POSITION_TYPE type = (ENUM_POSITION_TYPE)PositionGetInteger(POSITION_TYPE);
+
+      int ticketIndex = -1;
+      for(uint j = 0; j < trackedTickets.Size(); j++)
+      {
+         if(trackedTickets[j] == ticket) { ticketIndex = (int)j; break; }
+      }
+
+      // NEW TICKET DETECTED
+      if(ticketIndex == -1)
+      {
+         string tpStr = "Not Calculated";
+         string slStr = (sl > 0) ? DoubleToString(sl, _Digits) : "Not Set";
+
+         if(sl > 0 && tp == 0)
+         {
+            double risk = MathAbs(entryPrice - sl);
+            if(type == POSITION_TYPE_BUY)  tp = entryPrice + (risk * 2.0);
+            if(type == POSITION_TYPE_SELL) tp = entryPrice - (risk * 2.0);
+
+            int digits = (int)SymbolInfoInteger(symbol, SYMBOL_DIGITS);
+            tp = NormalizeDouble(tp, digits);
+            if(trade.PositionModify(ticket, sl, tp))
+            {
+               tpStr = DoubleToString(tp, digits) + " (Auto 1:2 RR)";
+            }
+         }
+         else if(tp > 0)
+         {
+            int digits = (int)SymbolInfoInteger(symbol, SYMBOL_DIGITS);
+            tpStr = DoubleToString(tp, digits);
+         }
+
+         // Add to tracking arrays
+         uint sz = trackedTickets.Size();
+         ArrayResize(trackedTickets, sz + 1);
+         ArrayResize(trackedOpenTimes, sz + 1);
+         ArrayResize(trackedSL, sz + 1);
+         ArrayResize(trackedTP, sz + 1);
+
+         trackedTickets[sz]   = ticket;
+         trackedOpenTimes[sz] = (datetime)PositionGetInteger(POSITION_TIME);
+         trackedSL[sz]        = sl;
+         trackedTP[sz]        = tp;
+
+         // Session Identification
+         MqlDateTime dt;
+         TimeToStruct((datetime)PositionGetInteger(POSITION_TIME), dt);
+         string sessionClass = "OTHER";
+         if(dt.hour >= InpAsianStart && dt.hour < InpLondonStart) sessionClass = "🌏 ASIAN";
+         else if(dt.hour >= InpLondonStart && dt.hour < InpNYStart) sessionClass = "🏛 LONDON";
+         else if(dt.hour >= InpNYStart) sessionClass = "🗽 NEW YORK";
+
+         // Send Executed Telegram Notification
+         string msg = "🔔 *NEW TRADE EXECUTED* 🔔\n\n" +
+                      "Ticket: " + IntegerToString(ticket) + "\n" +
+                      "Type: " + (type == POSITION_TYPE_BUY ? "🟢 BUY" : "🔴 SELL") + "\n" +
+                      "Symbol: " + symbol + "\n" +
+                      "Session Class: " + sessionClass + "\n" +
+                      "Volume: " + DoubleToString(PositionGetDouble(POSITION_VOLUME), 2) + "\n" +
+                      "Entry Price: " + DoubleToString(entryPrice, _Digits) + "\n" +
+                      "Open Time: " + TimeToString((datetime)PositionGetInteger(POSITION_TIME), TIME_DATE|TIME_SECONDS) + "\n" +
+                      "Stop Loss: " + slStr + "\n" +
+                      "Target (2R): " + tpStr;
+
+         SendTelegramMessage(msg);
+      }
+   }
+}
+
+//+------------------------------------------------------------------+
+//| Check & Enforce Session Cutoff Deadlines                        |
+//+------------------------------------------------------------------+
+void CheckSessionDeadlines()
+{
+   datetime now = TimeCurrent();
+   MqlDateTime dtNow;
+   TimeToStruct(now, dtNow);
+
+   int total = PositionsTotal();
+   for(int i = total - 1; i >= 0; i--)
+   {
+      ulong ticket = PositionGetTicket(i);
+      if(ticket <= 0 || !PositionSelectByTicket(ticket)) continue;
+
+      datetime openTime = (datetime)PositionGetInteger(POSITION_TIME);
+      MqlDateTime dtOpen;
+      TimeToStruct(openTime, dtOpen);
+
+      bool shouldClose = false;
+
+      // Asian Session Trade: Close at 12:30 Server Time (13:30 WAT)
+      if(dtOpen.hour >= InpAsianStart && dtOpen.hour < InpLondonStart)
+      {
+         if(dtNow.day == dtOpen.day && dtNow.mon == dtOpen.mon && dtNow.year == dtOpen.year)
+         {
+            if(dtNow.hour > 12 || (dtNow.hour == 12 && dtNow.min >= 30))
+            {
+               shouldClose = true;
+            }
+         }
+      }
+      // London Session Trade: Close at 15:30 Server Time (16:30 WAT)
+      else if(dtOpen.hour >= InpLondonStart && dtOpen.hour < InpNYStart)
+      {
+         if(dtNow.day == dtOpen.day && dtNow.mon == dtOpen.mon && dtNow.year == dtOpen.year)
+         {
+            if(dtNow.hour > 15 || (dtNow.hour == 15 && dtNow.min >= 30))
+            {
+               shouldClose = true;
+            }
+         }
+      }
+      // New York Session Trade: Close NEXT DAY at 06:30 Server Time (07:30 WAT)
+      else if(dtOpen.hour >= InpNYStart)
+      {
+         if(now >= openTime + 28800) // At least 8 hours elapsed
+         {
+            if((now / 86400) != (openTime / 86400))
+            {
+               if(dtNow.hour > 6 || (dtNow.hour == 6 && dtNow.min >= 30))
+               {
+                  shouldClose = true;
+               }
+            }
+         }
+      }
+
+      if(shouldClose)
+      {
+         trade.PositionClose(ticket);
+      }
+   }
+}
+
+//+------------------------------------------------------------------+
+//| Telegram WebRequest Dispatcher                                   |
+//+------------------------------------------------------------------+
+void SendTelegramMessage(string text)
+{
+   if(InpBotToken == "" || InpBotToken == "YOUR_TELEGRAM_BOT_TOKEN" || InpChatID == "" || InpChatID == "YOUR_TELEGRAM_CHAT_ID")
+   {
+      Print("Telegram skipped: set InpBotToken and InpChatID inputs first.");
+      return;
+   }
+
+   string url = "https://api.telegram.org/bot" + InpBotToken + "/sendMessage";
+   string headers = "Content-Type: application/json\r\n";
+   string body = "{\"chat_id\":\"" + EscapeJson(InpChatID) + "\", \"text\":\"" + EscapeJson(text) + "\", \"parse_mode\":\"Markdown\"}";
+
+   char data[];
+   char result[];
+   string result_headers;
+
+   StringToCharArray(body, data, 0, WHOLE_ARRAY, CP_UTF8);
+   ArrayResize(data, ArraySize(data) - 1);
+
+   int res = WebRequest("POST", url, headers, 10000, data, result, result_headers);
+   if(res != 200)
+   {
+      Print("Telegram WebRequest Failed, Error Code: ", res);
+   }
+}
